@@ -36,7 +36,10 @@ cd plugin/dsh && npm install && npm run build
 dsh plugin --profile desktop add <本目录绝对路径>
 ```
 
-> 无论哪种方式，**先装内核并接好 MCP**：`npm i -g @carloswon/cairn-memory@0.4.0`。
+> 无论哪种方式，**先装内核并接好 MCP**：`npm i -g @carloswon/cairn-memory@0.6`。
+> **内核必须 ≥ 0.6.0**。0.5.0 起插件的注入闸按内核返回的 `sensitivity` / `sync_policy` 判定，且是 **fail-closed**：
+> 内核低于 0.6.0 时这两个字段根本不存在，于是每条命中都被判为不可注入 —— 面板会显示「已过滤」，一条也进不去。
+> 这也是 0.5.1 面板能把「已过滤」如实显示出来的原因（旧版会误报成「未命中」）。
 > 重启 DSH 后才生效（插件从 `dist` 加载）。
 
 也可以在 DSH 的插件页手动添加。
@@ -53,6 +56,7 @@ dsh plugin --profile desktop add <本目录绝对路径>
 | `reinjectOnCompaction` | `true` | 上下文压缩成功后是否主动重注入本会话涉及过的记忆 |
 | `reinjectBudgetRatio` | `0.5` | 重注入预算占总预算的比例（独立于常规召回） |
 | `trackMax` | `200` | 每会话追踪的记忆上限，超出按最近使用淘汰 |
+| `projectPath` | 未设 | 可选。显式声明项目身份（路径或 git URL 别名），配置后召回携带项目标识，项目作用域记忆可被召回 |
 
 ## 压缩后重注入
 
@@ -83,7 +87,7 @@ dsh plugin --profile desktop add <本目录绝对路径>
 
 ## 已验证 / 未验证（诚实边界）
 
-**已由自动化测试覆盖**（`npx tsx --test plugin/dsh/tests/*.test.ts`，100 项）：
+**已由自动化测试覆盖**（`npx tsx --test plugin/dsh/tests/*.test.ts`，128 项）：
 
 - 开关与语义门槛判定（短消息不触发召回）
 - 敏感与 `local_only` 命中被过滤，不进入注入
@@ -95,12 +99,19 @@ dsh plugin --profile desktop add <本目录绝对路径>
 - 没有召回实现（MCP 未挂）时不注册任何钩子
 - **面板渲染结构**（stub React 跑组件树）：不抛错、两栏结构、三态文案、无条目数按钮、空态有文案
 
-**未验证**：
+**已在真实 DSH 上确认（2026-11-27，本机桌面端）**：
 
-- **与真实 DSH 的集成**：`agent/pre-step` 是否真的被触发、注入文本是否真的进入模型上下文——**未经手工冒烟确认**。
+- `agent/pre-step` 确实被触发：面板端点 `usage?debug=1` 的 `lastPreStep.fired` 为 `true`，且 `lastRecall.queries` 随消息变化。
+- 注入文本确实进入模型上下文：会话里可见 `以下记忆可能相关，仅供参照：` 及其条目（`source.kind = cairn-memory-injection`）。
+- 三态如实流转：真实库里「命中全被过滤」的步骤端点返回 `status:'filtered'`、`candidates:5`、`filteredCount:5`，活动记录记 `自动召回 已过滤 5 条（候选 5）`；换成可注入命中时返回 `status:'injected'`。
+- `projectPath` 生效：端点 `project.status` 为 `ok` 并带项目 UUID，项目作用域记忆进入候选。
+
+**仍未验证**：
+
 - 与 DSH 版本的兼容矩阵：只在单一桌面端版本上设计，未跨版本验证。
+- 注入对回答质量的实际影响：没有做过对照评测。
 
-因此能力分级保持 `fixture-only`，不标 `real-cli-tested`。
+**分级说明**：本项目的 `CapabilityLevel` 只有 `fixture-only` 与 `blocked` 两档（`src/agents/adapters.ts`），没有 `real-cli-tested`，所以这里**不擅自造第三档**。上面列的是「本机单版本手工确认过什么」，不构成跨版本兼容声明，也不宣称质量收益。
 
 ## 设计取舍
 
@@ -134,6 +145,7 @@ dsh plugin --profile desktop add <本目录绝对路径>
 | --- | --- |
 | `自动召回 候选5 注入3` | 本轮真有 3 条记忆进入上下文 |
 | `自动召回 已去重 5 条（本会话已注入 25 条）` | 命中了 5 条候选，但本会话都已注入过——**不是「什么都没找到」** |
+| `自动召回 已过滤 N 条（候选 M）` | 命中 M 条，全被注入闸挡下（本地限定 / 敏感 / 标签缺失）——**不是「没找到」** |
 | `自动召回 未命中` | 本轮一条候选都没有 |
 
 连续的「未产生新注入」同类步骤会**折叠成一条**：显示 `N 次` 与最近一次时间（`title` 里带首次时间，可算时间跨度）。带注入条目的记录永不折叠——否则空步会把真实注入挤出 120 条的内存环。因此左栏累计条数与右栏单步条数本来就不同，左栏底部有一行口径说明。
