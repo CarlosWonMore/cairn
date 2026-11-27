@@ -1125,3 +1125,82 @@ describe('项目身份召回（add-project-scope-recall）', () => {
     assert.equal((payload['project'] as { status?: string })?.status, 'off');
   });
 });
+
+describe('召回候选全被注入闸过滤：不得误报未命中', () => {
+  type FakeItem = Record<string, string>;
+
+  /** 固定命中集的最小 ctx：同一轮里所有查询路都返回同一批条目。 */
+  function makeFilterCtx(items: FakeItem[]) {
+    const routes: { path?: string; handler?: (req: unknown, res: unknown) => void }[] = [];
+    const ctx: Record<string, unknown> = {
+      tools: {
+        get: () => ({
+          execute: async () => ({ content: [{ type: 'text', text: JSON.stringify({ items }) }] }),
+        }),
+      },
+      webServer: { register: (o: unknown) => routes.push(o as never) },
+      on: (e: string, fn: unknown) => { ctx[e] = fn; },
+    };
+    function read(): Record<string, unknown> {
+      let body = '';
+      const handler = routes.find((r) => String(r.path).endsWith('/usage'))!.handler!;
+      handler({ method: 'GET', url: '/plugins/cairn-dsh-memory/usage?history=1' }, { writeHead: () => {}, end: (s: string) => { body = s; } });
+      return JSON.parse(body) as Record<string, unknown>;
+    }
+    return { ctx, read };
+  }
+
+  const step = () => ({
+    agent: { id: 'sess-F', inject: () => {} },
+    messages: [{ role: 'user', content: [{ type: 'text', text: '投影预算是多少' }] }],
+  });
+
+  it('全被过滤：写 filtered 状态与已过滤标签，候选数保留', async () => {
+    const { ctx, read } = makeFilterCtx([
+      { id: 'm1', kind: 'fact', sensitivity: 'normal', sync_policy: 'local_only', scope_preset: 'personal-global', content: '投影预算是 2KB' },
+      { id: 'm2', kind: 'fact', sensitivity: 'normal', sync_policy: 'local_only', scope_preset: 'personal-global', content: '库入口在 docs' },
+    ]);
+    apply(ctx, {});
+    const preStep = ctx['agent/pre-step'] as (p: unknown, n?: () => unknown) => Promise<unknown>;
+    await preStep(step(), () => {});
+
+    const payload = read();
+    assert.equal(payload['status'], 'filtered', '有候选但全被挡住必须记 filtered');
+    assert.equal(payload['label'], '已过滤');
+    assert.equal(payload['candidates'], 2);
+    assert.equal(payload['filteredCount'], 2);
+    assert.equal((payload['injected'] as unknown[]).length, 0, '一条都没进去');
+  });
+
+  it('全被过滤：活动记录写「已过滤」，不得写「未命中」', async () => {
+    const { ctx, read } = makeFilterCtx([
+      { id: 'm1', kind: 'fact', sensitivity: 'normal', sync_policy: 'local_only', scope_preset: 'personal-global', content: '投影预算是 2KB' },
+      { id: 'm2', kind: 'fact', sensitivity: 'normal', sync_policy: 'local_only', scope_preset: 'personal-global', content: '库入口在 docs' },
+    ]);
+    apply(ctx, {});
+    const preStep = ctx['agent/pre-step'] as (p: unknown, n?: () => unknown) => Promise<unknown>;
+    await preStep(step(), () => {});
+
+    const recent = read()['recent'] as { kind?: string; reason?: string; summary?: string }[];
+    const lastRecall = [...recent].reverse().find((e) => e.kind === 'recall');
+    assert.ok(lastRecall, '必须写入一条 recall 活动记录');
+    assert.equal(lastRecall!.reason, 'filtered');
+    assert.match(lastRecall!.summary ?? '', /过滤/);
+    assert.ok(!(lastRecall!.summary ?? '').includes('未命中'), `不得写成未命中，实际 ${lastRecall!.summary}`);
+  });
+
+  it('部分过滤：仍记 injected，filteredCount 如实记被挡条数', async () => {
+    const { ctx, read } = makeFilterCtx([
+      { id: 'm1', kind: 'fact', sensitivity: 'normal', sync_policy: 'encrypted', scope_preset: 'personal-global', content: '投影预算是 2KB' },
+      { id: 'm2', kind: 'fact', sensitivity: 'normal', sync_policy: 'local_only', scope_preset: 'personal-global', content: '库入口在 docs' },
+    ]);
+    apply(ctx, {});
+    const preStep = ctx['agent/pre-step'] as (p: unknown, n?: () => unknown) => Promise<unknown>;
+    await preStep(step(), () => {});
+
+    const payload = read();
+    assert.equal(payload['status'], 'injected', '有一条进去了就是 injected');
+    assert.equal(payload['filteredCount'], 1);
+    assert.equal((payload['injected'] as unknown[]).length, 1);
+  });
+});

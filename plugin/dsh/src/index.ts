@@ -76,6 +76,8 @@ export interface InjectionOutcome {
   deduped: number;
   /** 本轮结束时本会话累计注入条数（去重集合大小）。 */
   sessionTotal: number;
+  /** 仅 filtered 分支赋值，等于 usage.filteredCount（本轮召回全部被注入闸过滤的条数）。 */
+  filtered?: number;
 }
 
 const DEFAULTS = { enabled: true, budgetBytes: 1536, topK: 5, reinjectOnCompaction: true, reinjectBudgetRatio: 0.5, trackMax: 200 } as const;
@@ -126,11 +128,14 @@ export function createInjector(deps: { recall: RecallFn; config?: PluginConfig }
       firstIncludedId: rendered.includedIds[0] ?? '(none)',
     });
 
-    // 只在**真正有内容注入**时更新 lastUsage。
+    // 只在**本轮有信息量**时更新 lastUsage：真注入，或召回到候选但全被注入闸过滤。
     // 2026-11-02 缺陷：pre-step 每步都跑一次 runOnce，去重后 fresh 为空即早退；
     // 早退若也写 lastUsage，会用「空」覆盖掉上一步的真实结果，
     // 于是端点显示 candidates=5 但 injected=[]、status=miss —— 而注入其实发生过。
-    if (rendered.includedIds.length > 0) {
+    // 全被过滤不能走那条早退：什么都不写会让面板把「有候选、只是被规则挡住」
+    // 误报成「未命中」，这正是 buildUsage 三态里 filtered 存在的理由。
+    const informative = rendered.includedIds.length > 0 || filteredCount > 0;
+    if (informative) {
       lastUsage = buildUsage({
         candidates: hits.length,
         injectable: safe.map((h) => ({ id: h.id, kind: h.kind, content: h.content, scope: h.scopePreset })),
@@ -140,17 +145,34 @@ export function createInjector(deps: { recall: RecallFn; config?: PluginConfig }
         bytesBudget: cfg.budgetBytes,
         filteredCount,
       });
+    }
+    // 重注入要与面板的「本会话累计」一致，所以原文只在真注入时更新：
+    // 全被过滤时不能把上一轮的真实注入换成空。
+    if (rendered.includedIds.length > 0) {
       const allow = new Set(injectedIds);
       lastInjectedItems = safe.filter((h) => allow.has(h.id));
     }
 
     // 判定顺序（design D1）：先判候选再判去重——候选为 0 时 deduped 恒 0，
     // 顺序写反会把「什么都没找到」误标成「已去重」。
+    // filtered 必须排在 all_seen 之前：两者可能同时成立（过滤后剩下的正好都被去重），
+    // 此时「被规则挡住」是本轮更靠前的语义，写「已去重」会掩盖过滤。
     // 守卫用 includedIds 而不是 text.length：预算极小时 renderInjection 只回一行
     // 表头，text 非空但一条记忆都没进去，那不算 ok。
     if (rendered.includedIds.length === 0) {
-      const reason = hits.length === 0 ? 'miss' : deduped > 0 ? 'all_seen' : 'nothing_new';
-      return { injected: false, reason, text: '', selected: 0, truncated: 0, injectedIds: [], candidates: hits.length, deduped, sessionTotal: dedupe.size() };
+      const reason = hits.length === 0 ? 'miss' : filteredCount > 0 ? 'filtered' : deduped > 0 ? 'all_seen' : 'nothing_new';
+      return {
+        injected: false,
+        reason,
+        text: '',
+        selected: 0,
+        truncated: 0,
+        injectedIds: [],
+        candidates: hits.length,
+        deduped,
+        sessionTotal: dedupe.size(),
+        ...(reason === 'filtered' ? { filtered: filteredCount } : {}),
+      };
     }
     dedupe.add(injectedIds);
     return {
@@ -572,6 +594,9 @@ function recallSummary(out: InjectionOutcome): string {
   if (out.reason === 'ok') return `自动召回 候选${out.candidates} 注入${out.selected}`;
   if (out.reason === 'all_seen') return `自动召回 已去重 ${out.deduped} 条（本会话已注入 ${out.sessionTotal} 条）`;
   if (out.reason === 'miss') return '自动召回 未命中';
+  // 召回到候选、全被注入闸挡住：这不是「未命中」，必须与 miss 分开写，
+  // 否则用户会以为检索没找到，实际是找到了但按敏感度/同步策略被过滤。
+  if (out.reason === 'filtered') return `自动召回 已过滤 ${out.filtered ?? 0} 条（候选 ${out.candidates}）`;
   // 候选存在但一条都没进去（全被安全规则过滤 / 预算连一行都放不下）：保留旧语义，
   // 但不能写成「注入0」——那和「什么都没发生」读起来一样。
   if (out.reason === 'nothing_new') return `自动召回 候选${out.candidates} 未注入 (nothing_new)`;

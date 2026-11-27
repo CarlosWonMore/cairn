@@ -1261,3 +1261,37 @@ webUI 记忆视图默认活动视图（用户在对端把 38 条已归档误读�
 **夹具契约收紧（风险 1 的预期落地）**：4 个测试文件用伪项目 id（`proj-a`/`proj-alpha`/`proj-empty`）直调 `resolvePreset`，被新闸如实拒绝——统一改 `uuidv7()`（`export.test.ts` / `search.test.ts` / `scope.test.ts` / `render.test.ts` / `scope-authz.test.ts`；`scope.test.ts:82/84` 为纯内存 `scopeAllowsRead` 对象不落库，保留）。
 
 **门禁（全部主会话独立复跑）**：`npm test` **922 / 921 pass / 0 fail / 1 skip**（较 0.6.8 基线 +14：0.6.9 提交自带 8 + 本变更 6）；`test:e2e` PASS（items 533 / distinctContents 336 / maxPerContent 1）；typecheck 0 错；真实库 doctor `ok:true / problems:[] / 畸形项 0`（证据 `artifacts/project-uuid-doctor-2026-11-17.json`）。
+
+---
+
+## 2026-11-27 追加：fix-filtered-recall-visibility（召回全被过滤时误报未命中）
+
+**现象**：DSH 面板长期显示「未命中」，而同一 payload 里 `candidates:5`、`render.safe:0`。用户据此判断「记忆都没注入」。
+
+**根因**：`runOnce` 只在真正注入时写 `lastUsage`（`plugin/dsh/src/index.ts:133`），全被注入闸过滤时保持 `EMPTY_USAGE` → 端点回 `status:'miss'`；活动记录同理只可能落 `miss / all_seen / nothing_new`，永远拿不到 `filtered`。`buildUsage` 的三态判定本身是对的，但**真实链路走不到**那一支 —— 所以 `usage-state.test.ts` 全绿而线上误报。这是 2026-11-02 修「去重早退覆盖 lastUsage」时带出来的回归。
+
+**数据面**（同日本机真实库）：active 61 条 = personal-global 7 + project-global 31 + device-local 23。device-local 全部 `local_only`，注入闸必拦（`local_only` 的语义是「不许离开本机语境」，注入会把正文写进会话日志与模型请求）；project-global 因未配 `projectPath` 检索看不见。于是「每步 5 候选 / 0 注入」稳定复现。
+
+**改动**（`plugin/dsh/src/index.ts`，CodeBuddy CLI / deepseek-v4.1-flash / effort high 实现，主会话独立验收）：
+1. `InjectionOutcome` 增 `filtered?: number`；
+2. 状态写入条件 `includedIds.length > 0` → `includedIds.length > 0 || filteredCount > 0`（`lastInjectedItems` 仍只在真注入时更新，`dedupe.add` 不变）；
+3. 早退 reason 顺序 `miss → filtered → all_seen → nothing_new`；
+4. `recallSummary` 增 `自动召回 已过滤 N 条（候选 M）`。
+
+**配置**（本机 profile 补丁，不入包）：`profiles/desktop/cordis.patch.yml` 末尾加 `- id: cairn-dsh-memory` + **完整** config（含 `projectPath`）。备份 `cordis.patch.yml.bak-pre-projectpath-20261127`。
+
+**验收证据**：
+- 插件测试 128/128 通过（原 125 + 新增 3 条链路级断言）。
+- 变异对照：摘掉 `|| filteredCount > 0` → 新断言变红（`'miss' !== 'filtered'`）；还原后全绿。断言非空转。
+- 根 `npm test`：922 tests / 921 pass / 0 fail / 1 skip。
+- 真机端点（热重载后）：`status:'filtered'`、`label:'已过滤'`、`candidates:5`、`filteredCount:5`；活动记录 `自动召回 已过滤 5 条（候选 5）`、`reason:'filtered'`；`project:{status:'ok', id:'01a1daf8-…'}`。
+
+**三条新陷阱**（都已实测踩过）：
+1. **补丁的 `config` 是整对象替换，不是深合并**（asar `patch/apply.js` 的 `applyPatches`：`for (const [key,value] of Object.entries(overrides)) target[key]=value`）。给 `cairn-dsh-memory` 加 `projectPath` 必须**重复全部 config 键**，漏一个就丢一个，且没有任何警告。
+2. **重建 dist 之后必须触发一次重新组合**：touch `profiles/desktop/cordis.patch.yml`（纯注释变更即可）会重载插件，日志出现 `plugin.state … previous:0 → state:1 → state:2`。只 touch `dist/index.js` 不够 —— 实测 touch dist 后端点仍是旧闭包数据。
+3. **判据是端点 payload，不是源码**：`grep filtered dist/index.js` 有命中 ≠ 宿主已加载；必须看 `usage?debug=1` 的 `status` 与 `recent[].reason`。
+
+**另一条自身事故（写文档时）**：用 `read(limit:15)` 取全文再 `write` 回去，把本文档 712 行历史章节截掉了（1263 → 571 行）。已 `git checkout HEAD -- docs/M0-session-handoff.md` 恢复，再改用「锚定末行 + 追加」的方式重写本节。**教训：读文件拿全文时不要给 limit；要追加就用锚定替换，别读-改-写整篇。**
+
+**未做（需另行提案）**：让 `topK` 作用于「过滤后可注入的命中」，避免 device-local 挤占配额。这改变检索语义，需先与用户裁定。
+
